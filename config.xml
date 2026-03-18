@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Antigravity — Game Configuration
+    Edit these values to tweak physics, visuals, and difficulty.
+-->
+<GameConfig>
+
+    <!-- ── Window & Timing ───────────────────────── -->
+    <Window width="400" height="650" fps="60" title="Antigravity" />
+
+    <!-- ── Physics ───────────────────────────────── -->
+    <Physics
+        gravity="0.25"
+        jump_strength="-5.5"
+        terminal_velocity="10"
+        pipe_speed="4.0"
+    />
+
+    <!-- ── Colors (hex) ──────────────────────────── -->
+    <Colors>
+        <Player    primary="#00FFCC"  glow="#00AAFF"  trail="#00FFCC" />
+        <Obstacle  primary="#FF0055"  edge="#FF335C"  glow="#FF0055"  />
+        <Background dark="#1A1A2E"   light="#16213E"                  />
+        <UI        text="#FFFFFF"    score="#00FFCC"  shadow="#000000" />
+        <Ground    top="#0F0F23"     bottom="#090912"                  />
+    </Colors>
+
+    <!-- ── Difficulty ────────────────────────────── -->
+    <Difficulty
+        pipe_gap="150"
+        spawn_rate_ms="1200"
+        pipe_width="65"
+        gap_y_min="140"
+        gap_y_max="430"
+    />
+
+    <!-- ── Particles ─────────────────────────────── -->
+    <Particles
+        trail_count="2"
+        burst_count="30"
+        trail_lifetime="0.45"
+        burst_lifetime="0.8"
+        trail_speed="40"
+        burst_speed="180"
+    />
+
+    <!-- ── Parallax Layers ───────────────────────── -->
+    <Parallax>
+        <Layer id="0" speed_factor="0.5" color="#12122a" star_color="#4466aa" star_count="60" />
+        <Layer id="1" speed_factor="1.0" color="#0f0f20" star_color="#6688cc" star_count="30" />
+    </Parallax>
+
+</GameConfig>
