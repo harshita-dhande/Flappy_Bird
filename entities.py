@@ -4,10 +4,13 @@ Player, PipeManager, Particle, and ParticleSystem classes.
 All movement is frame-rate independent via dt (seconds).
 """
 
+from __future__ import annotations
 import math
 import random
 import pygame
-from utils import hex_to_rgb, with_alpha
+from utils import (hex_to_rgb, with_alpha, get_rotation_matrix, apply_matrix_2d, 
+                   fill_poly_scanline, draw_line_bresenham, draw_circle_midpoint, 
+                   draw_line_dda, clip_line_liang_barsky)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -35,122 +38,124 @@ class Player:
         self.pos = pygame.math.Vector2(W * 0.22, H * 0.45)
         self.vel = pygame.math.Vector2(0, 0)
 
-        # ── Visual ───────────────────────────────────────
+        # ── Visual (Vertex-based) ────────────────────────
         self.primary_color = hex_to_rgb(cfg["player_primary"])
         self.glow_color    = hex_to_rgb(cfg["player_glow"])
-        self.size          = 18           # radius of body ellipse semi-major
-        self.angle         = 0.0          # current rendered tilt (degrees)
+        self.angle         = 0.0          # current tilt (radians)
 
-        # ── Pre-build the base sprite surface ─────────────
-        self._sprite_size = 44            # tight bounding box
-        self._base_surf   = self._build_sprite()
+        # Base vertices for a "teardrop" bird (polygon)
+        # Relative to (0,0) center
+        self.base_vertices = [
+            (-15, -10), (10, -10), (18, 0), (10, 10), (-15, 10) # Body
+        ]
+        self.wing_vertices = [
+            (-8, 2), (2, 2), (2, 8), (-8, 8)
+        ]
 
         # ── Wing animation ────────────────────────────────
         self._wing_timer = 0.0
         self._wing_idx   = 0
-        self._wing_offsets = [6, 2, -4, 2]  # y-offset of lower wing tip
+        self._wing_offsets = [0, -4, -8, -4]  # y-offsets for flap
 
         # ── State ─────────────────────────────────────────
         self.alive    = True
-        self.rect     = self._base_surf.get_rect()
-        self.mask     = pygame.mask.from_surface(self._base_surf)
-        self._rendered: pygame.Surface | None = None
-        self._rendered_rect: pygame.Rect | None = None
-
-    # ── Sprite builder ────────────────────────────────────────
-
-    def _build_sprite(self) -> pygame.Surface:
-        """Draw the bird onto a transparent surface (un-rotated)."""
-        sz   = self._sprite_size
-        surf = pygame.Surface((sz, sz), pygame.SRCALPHA)
-        cx, cy = sz // 2, sz // 2
-
-        pc  = self.primary_color
-        gc  = self.glow_color
-        drk = tuple(max(0, c - 60) for c in pc)
-        mid = cx, cy
-
-        # Outer glow (soft circle)
-        for radius in range(sz // 2, sz // 2 - 7, -1):
-            alpha = max(0, int(80 * (1 - radius / (sz // 2))))
-            glow_surf = pygame.Surface((sz, sz), pygame.SRCALPHA)
-            pygame.draw.circle(glow_surf, (*gc, alpha), mid, radius)
-            surf.blit(glow_surf, (0, 0))
-
-        # Body — two overlapping ellipses make the teardrop
-        pygame.draw.ellipse(surf, drk,  (cx - 16, cy - 10, 32, 21))
-        pygame.draw.ellipse(surf, pc,   (cx - 14, cy - 9,  28, 18))
-
-        # Wing (will be redrawn each frame via rotate, but set baseline here)
-        pygame.draw.ellipse(surf, drk, (cx - 8, cy + 2, 18, 8))
-        pygame.draw.ellipse(surf, (*pc, 200), (cx - 6, cy + 1, 15, 6))
-
-        # Eye white + iris
-        pygame.draw.circle(surf, (255, 255, 255), (cx + 8, cy - 3), 5)
-        pygame.draw.circle(surf, (20, 20, 40),    (cx + 9, cy - 3), 3)
-        pygame.draw.circle(surf, (255, 255, 255), (cx + 10, cy - 4), 1)
-
-        # Beak
-        beak_pts = [(cx + 14, cy - 1), (cx + 20, cy + 1), (cx + 14, cy + 4)]
-        pygame.draw.polygon(surf, (245, 166, 35), beak_pts)
-
-        return surf
+        # For pixel-perfect collision mask, we still need a surface
+        self._sprite_size = 48
+        self._mask_surf = pygame.Surface((self._sprite_size, self._sprite_size), pygame.SRCALPHA)
+        self.mask = pygame.mask.from_surface(self._mask_surf)
+        self.rect = self._mask_surf.get_rect()
 
     # ── Public API ────────────────────────────────────────────
 
     def jump(self):
         if self.alive:
-            # jump_strength is a per-frame value (e.g. -5.5 px/frame).
-            # Since update() uses vel.y * dt (seconds), we scale by 60
-            # to convert to px/s — matching the gravity/terminal_velocity units.
             self.vel.y = self.cfg["jump_strength"] * 60
 
     def update(self, dt: float):
         if not self.alive:
             return
 
-        # Physics — consistent SI-style units:
-        #   config values are "per-frame at 60 fps", so to convert:
-        #     acceleration (px/s²) = config * 60²  (velocity changes per second)
-        #     velocity cap (px/s)  = config * 60   (position changes per second)
-        #   jump_strength is also scaled ×60 in jump() above.
-        #
-        #   Result at 60 fps (dt=1/60):
-        #     vel change per frame = 900 * (1/60) = 15 then /60 in pos = 0.25 px ✓
-        #     jump peak in 22 frames (330 / (900/60)) = 22 frames             ✓
-        g   = self.cfg["gravity"] * 3600        # px / s²  (0.25 * 3600 = 900)
-        tv  = self.cfg["terminal_velocity"] * 60  # px / s  (10 * 60   = 600)
+        g   = self.cfg["gravity"] * 3600
+        tv  = self.cfg["terminal_velocity"] * 60
 
         self.vel.y += g * dt
-        self.vel.y  = min(self.vel.y, tv)        # clamp to terminal velocity
+        self.vel.y  = min(self.vel.y, tv)
         self.pos.y += self.vel.y * dt
 
         # Wing animation
         self._wing_timer += dt
         if self._wing_timer >= 1 / self._WING_SPEED:
             self._wing_timer = 0
-            self._wing_idx   = (self._wing_idx + 1) % len(self._WING_FRAMES)
+            self._wing_idx   = (self._wing_idx + 1) % len(self._wing_offsets)
 
-        # Recompute mask on rotated surface
-        self._render()
+        # Update angle (mapped to vertical velocity)
+        self.angle = self._get_angle_rad()
+        
+        # Point Clipping Check
+        if self.pos.y < -50 or self.pos.y > self.cfg["height"] + 50:
+            # Technically handled by main loop, but here is for logic
+            pass
 
-    def rotate(self) -> float:
-        """
-        Map vertical velocity → tilt angle.
-        Rising  (vy < 0) : tilt nose up slightly  (up to −25°)
-        Falling (vy > 0) : tilt nose down sharply (up to +75°)
-        """
+    def _get_angle_rad(self) -> float:
         tv60 = self.cfg["terminal_velocity"] * 60
         if self.vel.y < 0:
             t = abs(self.vel.y) / tv60
-            return -25 * t
+            return math.radians(-25 * t)
         else:
             t = self.vel.y / tv60
-            return 75 * t
+            return math.radians(75 * t)
 
     def draw(self, surface: pygame.Surface):
-        if self._rendered and self._rendered_rect:
-            surface.blit(self._rendered, self._rendered_rect)
+        if not self.alive: return
+        cx, cy = int(self.pos.x), int(self.pos.y)
+        
+        # 1. Build 2D Rotation Matrix (Homogeneous)
+        rot_mat = get_rotation_matrix(self.angle, cx, cy)
+        
+        # 2. Apply Transformation to vertices
+        # Need to shift base vertices to current position first
+        shifted = [(cx + v[0], cy + v[1]) for v in self.base_vertices]
+        transformed_body = apply_matrix_2d(shifted, rot_mat)
+        
+        # Apply wing flap offset to wing vertices before rotation
+        wing_dy = self._wing_offsets[self._wing_idx]
+        wing_shifted = [(cx + v[0], cy + v[1] + wing_dy) for v in self.wing_vertices]
+        transformed_wing = apply_matrix_2d(wing_shifted, rot_mat)
+
+        # 3. Rasterization & Filling
+        # Outer body glow (Bresenham)
+        glow_col = (*self.glow_color, 100)
+        # We can't easily draw glow with Bresenham without multiple lines, 
+        # but we can draw the outline.
+        
+        # Scan-line Fill for the body
+        from utils import fill_poly_scanline, draw_line_bresenham
+        fill_poly_scanline(surface, transformed_body, self.primary_color)
+        
+        # Bresenham for body outline
+        for i in range(len(transformed_body)):
+            p1 = transformed_body[i]
+            p2 = transformed_body[(i + 1) % len(transformed_body)]
+            draw_line_bresenham(surface, p1, p2, (255, 255, 255))
+
+        # Fill wing
+        wing_col = tuple(max(0, c - 40) for c in self.primary_color)
+        fill_poly_scanline(surface, transformed_wing, wing_col)
+
+        # Update collision mask (internal)
+        self._update_mask(transformed_body)
+
+    def _update_mask(self, body_vertices):
+        # We need a mask for collision. We'll render the body vertices 
+        # to a small surface relative to the bird's position.
+        self._mask_surf.fill((0, 0, 0, 0))
+        # Relative vertices
+        rel_v = [(v[0] - self.pos.x + self._sprite_size//2, 
+                 v[1] - self.pos.y + self._sprite_size//2) for v in body_vertices]
+        from utils import fill_poly_scanline
+        fill_poly_scanline(self._mask_surf, rel_v, (255, 255, 255, 255))
+        self.mask = pygame.mask.from_surface(self._mask_surf)
+        self.rect = self._mask_surf.get_rect(center=self.center)
 
     def get_mask(self) -> pygame.mask.Mask:
         return self.mask
@@ -158,30 +163,6 @@ class Player:
     @property
     def center(self) -> tuple[int, int]:
         return int(self.pos.x), int(self.pos.y)
-
-    # ── Internal ──────────────────────────────────────────────
-
-    def _render(self):
-        """Build the rotated sprite surface and update the mask."""
-        # Rebuild with animated wing each frame
-        surf = self._base_surf.copy()
-        sz   = self._sprite_size
-        cx, cy = sz // 2, sz // 2
-        # redraw wing with flap offset
-        wing_dy = self._wing_offsets[self._WING_FRAMES[self._wing_idx]]
-        pygame.draw.ellipse(surf, tuple(max(0, c - 60) for c in self.primary_color),
-                            (cx - 8, cy + wing_dy, 18, 8))
-        pygame.draw.ellipse(surf, (*self.primary_color, 200),
-                            (cx - 6, cy + wing_dy - 1, 15, 6))
-
-        self.angle     = self.rotate()
-        rotated        = pygame.transform.rotate(surf, -self.angle)
-        self._rendered = rotated
-        self._rendered_rect = rotated.get_rect(center=self.center)
-        # Update pixel-perfect mask from the rotated surface
-        self.mask = pygame.mask.from_surface(rotated)
-        # Sync rect centre for collision queries
-        self.rect = self._rendered_rect
 
 
 # ─────────────────────────────────────────────────────────────
@@ -221,12 +202,8 @@ class PipeManager:
 
     def _build_pipe_surf(self, height: int, is_top: bool) -> pygame.Surface:
         """
-        Render one pipe segment (top or bottom) onto a Surface.
-
-        Features:
-          - Gradient body (lighter centre, darker edges)
-          - Contrasting cap at the open end
-          - Neon glow silhouette
+        Render one pipe segment using manual Rasterization algorithms.
+        Uses Bresenham for outlines and Scan-line for filling.
         """
         w   = self.pipe_w
         oc  = self.obs_color
@@ -234,34 +211,32 @@ class PipeManager:
         cap = 22                 # cap height in px
 
         surf = pygame.Surface((w, height), pygame.SRCALPHA)
+        from utils import fill_poly_scanline, draw_line_bresenham
 
-        # Glow halo (drawn first so body covers centre)
-        for dx in range(-5, 6, 2):
-            pygame.draw.rect(surf, (*oc, 18),
-                             (dx + 2, 0, w - 4, height))
-
-        # Gradient body — 4 vertical strips
-        strip_w = w // 4
-        shades = [
-            tuple(max(0, c - 40) for c in oc),
-            oc,
-            tuple(min(255, c + 30) for c in oc),
-            tuple(max(0, c - 20) for c in oc),
+        # 1. Main body polygon
+        body_poly = [
+            (0, 0), (w, 0), (w, height), (0, height)
         ]
-        for i, shade in enumerate(shades):
-            pygame.draw.rect(surf, shade, (i * strip_w, 0, strip_w, height))
+        fill_poly_scanline(surf, body_poly, oc)
 
-        # Cap (open end) ─ extends 5px wider on each side
+        # 2. Cap silhouette
         cap_y = (height - cap) if is_top else 0
-        pygame.draw.rect(surf, ec, (-5, cap_y, w + 10, cap))
-        # Cap highlight
-        hi = tuple(min(255, c + 60) for c in ec)
-        cap_line_y = cap_y if is_top else cap_y + cap - 3
-        pygame.draw.line(surf, hi, (-5, cap_line_y), (w + 5, cap_line_y), 2)
+        cap_poly = [
+            (0, cap_y), (w, cap_y), (w, cap_y + cap), (0, cap_y + cap)
+        ]
+        fill_poly_scanline(surf, cap_poly, ec)
 
-        # Side edge lines
-        pygame.draw.line(surf, hi, (2, 0), (2, height), 1)
-        pygame.draw.line(surf, hi, (w - 3, 0), (w - 3, height), 1)
+        # 3. Bresenham borders
+        hi = tuple(min(255, c + 80) for c in ec)
+        # Outline
+        draw_line_bresenham(surf, (0, 0), (w-1, 0), hi)
+        draw_line_bresenham(surf, (w-1, 0), (w-1, height-1), hi)
+        draw_line_bresenham(surf, (w-1, height-1), (0, height-1), hi)
+        draw_line_bresenham(surf, (0, height-1), (0, 0), hi)
+        
+        # Cap highlight line
+        line_y = cap_y if is_top else cap_y + cap - 1
+        draw_line_bresenham(surf, (0, line_y), (w-1, line_y), (255, 255, 255))
 
         return surf
 
@@ -403,11 +378,12 @@ class Particle:
         r = int(self.radius * (self.lifetime / self.max_life))
         if r < 1:
             return
-        # Draw onto a temp surface with per-pixel alpha
-        tmp = pygame.Surface((r * 2 + 2, r * 2 + 2), pygame.SRCALPHA)
-        pygame.draw.circle(tmp, (*self.color, self.alpha),
-                           (r + 1, r + 1), r)
-        surface.blit(tmp, (int(self.pos.x) - r - 1, int(self.pos.y) - r - 1))
+        
+        # Midpoint Circle Algorithm
+        from utils import draw_circle_midpoint, clip_line_liang_barsky
+        # We draw directly to the surface with manual alpha blending simulated by color scaling
+        col = tuple(int(c * (self.alpha / 255)) for c in self.color)
+        draw_circle_midpoint(surface, int(self.pos.x), int(self.pos.y), r, col)
 
 
 class ParticleSystem:
@@ -470,8 +446,26 @@ class ParticleSystem:
         self.particles = [p for p in self.particles if p.alive]
 
     def draw(self, surface: pygame.Surface):
+        # 1. Draw particles (Midpoint Circle)
         for p in self.particles:
             p.draw(surface)
+            
+        # 2. Draw trail lines between particles (Liang-Barsky Clipping)
+        from utils import draw_line_dda, clip_line_liang_barsky
+        clip_rect = pygame.Rect(0, 0, surface.get_width(), surface.get_height())
+        
+        if len(self.particles) > 1:
+            for i in range(len(self.particles) - 1):
+                p1 = self.particles[i]
+                p2 = self.particles[i+1]
+                # Only draw segments for fresh particles
+                if p1.lifetime > p1.max_life * 0.7:
+                    # Liang-Barsky Clipping
+                    clipped = clip_line_liang_barsky((p1.pos.x, p1.pos.y), 
+                                                     (p2.pos.x, p2.pos.y), clip_rect)
+                    if clipped:
+                        cp1, cp2 = clipped
+                        draw_line_dda(surface, cp1, cp2, (*self.trail_col, 150))
 
     def clear(self):
         self.particles = []

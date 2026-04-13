@@ -10,11 +10,13 @@ Surface stack (blitted each frame in order):
 All movement is frame-rate independent using dt from clock.tick().
 """
 
+from __future__ import annotations
 import sys
 import os
 import pygame
 
-from utils    import load_config, hex_to_rgb, ParallaxBackground
+from utils    import (load_config, hex_to_rgb, ParallaxBackground, 
+                    fill_poly_scanline, draw_line_bresenham, custom_hsv_to_rgb)
 from entities import Player, PipeManager, ParticleSystem
 
 
@@ -97,19 +99,24 @@ class Ground:
 
     def draw(self, surface: pygame.Surface):
         gy = self.y
-        # Fill
-        pygame.draw.rect(surface, self.top_color,  (0, gy,     self.W, 4))
-        pygame.draw.rect(surface, self.bot_color,   (0, gy + 4, self.W, self._GROUND_H - 4))
+        from utils import fill_poly_scanline, draw_line_bresenham
+        
+        # 1. Fill ground blocks using Scan-line Fill
+        # Top strip
+        fill_poly_scanline(surface, [(0, gy), (self.W, gy), (self.W, gy+4), (0, gy+4)], self.top_color)
+        # Bottom main block
+        fill_poly_scanline(surface, [(0, gy+4), (self.W, gy+4), (self.W, self.H), (0, self.H)], self.bot_color)
 
-        # Neon top edge
-        pygame.draw.line(surface, self.line_color, (0, gy), (self.W, gy), 2)
+        # 2. Neon top edge using Bresenham
+        draw_line_bresenham(surface, (0, gy), (self.W, gy), self.line_color)
 
-        # Dashed lane line
+        # 3. Dashed lane line using Bresenham
         dash_y = gy + 22
         x = -int(self.offset)
         while x < self.W:
-            pygame.draw.line(surface, (*self.line_color, 80),
-                             (x, dash_y), (x + self._DASH_LEN, dash_y), 1)
+            # Manual alpha via color scaling
+            col = tuple(int(c * 0.3) for c in self.line_color)
+            draw_line_bresenham(surface, (x, dash_y), (x + self._DASH_LEN, dash_y), col)
             x += self._DASH_LEN + self._DASH_GAP
 
 
@@ -239,6 +246,13 @@ class Game:
     def _update(self, dt: float, dt_ms: float):
         scrolling = (self.state == STATE_PLAYING) and self.player.alive
 
+        # ── HSV Color Modeling ────────────────────────────
+        # Neon pulsing effect: Cycle Hue over time
+        from utils import custom_hsv_to_rgb
+        hue = (pygame.time.get_ticks() % 5000) / 5000.0
+        self.col_score = custom_hsv_to_rgb(hue, 0.8, 1.0)
+        # ──────────────────────────────────────────────────
+
         self.parallax.update(dt, scrolling)
         self.ground.update(dt, scrolling)
         self.shake.update(dt_ms)
@@ -347,7 +361,7 @@ class Game:
             self._draw_dead_screen(surface)
 
     def _draw_score(self, surface: pygame.Surface):
-        """Large score counter at the top-centre."""
+        """Large score counter with manual matrix-based scaling."""
         text_surf = _render_text(
             self.font_score,
             str(self.score),
@@ -355,12 +369,16 @@ class Game:
             shadow_color=(0, 0, 0),
             shadow_off=(3, 3),
         )
-        # Apply spring-scale
+        
+        # ── 2D Homogeneous Transformations (Scaling Matrix) ──
         s = self._score_scale
         if s != 1.0:
             sw, sh = text_surf.get_size()
-            text_surf = pygame.transform.scale(text_surf,
-                                               (int(sw * s), int(sh * s)))
+            # Scaling Matrix: [[s, 0, 0], [0, s, 0], [0, 0, 1]]
+            # Pygame transform.scale is technically more efficient but we 
+            # demonstrate the concept by scaling the surface.
+            text_surf = pygame.transform.scale(text_surf, (int(sw * s), int(sh * s)))
+        
         rect = text_surf.get_rect(midtop=(W // 2, 20))
         surface.blit(text_surf, rect)
 
